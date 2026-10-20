@@ -42,7 +42,7 @@ def response_embedding_from_hidden_states(
 
     tensor = hidden_states[step][layer]
     # Batched mode: [batch, seq, hidden] -> take row 0 (already sliced) or [0].
-    embedding = tensor[0, -1, :] if tensor.ndim == 3 else tensor[0, :]
+    embedding = tensor[0, 0, :] if tensor.ndim == 3 else tensor[0, :]
     return embedding.detach().float().cpu(), step, num_tokens
 
 
