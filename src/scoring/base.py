@@ -10,6 +10,8 @@ import torch
 
 class BaseScorer(ABC):
     name: str = "base"
+    requires_hidden_states: bool = True
+    requires_scores: bool = False
 
     @abstractmethod
     def score(
