@@ -38,6 +38,7 @@ class SequenceLogProbability(BaseScorer):
     """Negative sequence log-probability: lower likelihood -> more hallucination."""
 
     name = "sequence_logprob"
+    requires_scores = True
 
     def score(self, *, hidden_states_per_sample, ids_per_sample, scores_per_sample=None):
         if scores_per_sample is None:
@@ -58,6 +59,7 @@ class TokenEntropy(BaseScorer):
     """Mean per-step token entropy along generated tokens."""
 
     name = "token_entropy"
+    requires_hidden_states = False
 
     def score(self, *, hidden_states_per_sample, ids_per_sample, scores_per_sample=None):
         if scores_per_sample is None:
