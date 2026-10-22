@@ -44,7 +44,7 @@ feature_clipping:
   enabled: true
   memory_bank_size: 3000
   percentile: 0.2              # each tail, in percent
-  target_layer: "model.model.decoder.layers[-2]"
+  target_layer: "model.decoder.layers[-2]"
 
 correctness:
   rouge_l_threshold: 0.5
