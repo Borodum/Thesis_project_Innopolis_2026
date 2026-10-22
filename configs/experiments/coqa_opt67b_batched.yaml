@@ -1,4 +1,4 @@
-defaults: "../../default.yaml"
+defaults: "../default.yaml"
 
 experiment:
   name: "inside_coqa_opt67b_full_fc_batched_v1"
