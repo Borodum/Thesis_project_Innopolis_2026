@@ -50,7 +50,7 @@ class ExperimentSettings:
     name: str
     run_dir: Optional[str] = None
     base_out_dir: str = "./runs"
-    seed: int = 2023
+    seed: int = 2026
 
     def resolved_run_dir(self) -> str:
         return self.run_dir or os.path.join(self.base_out_dir, self.name)
