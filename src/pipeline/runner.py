@@ -157,7 +157,7 @@ class ExperimentRunner:
         run_name = cfg.experiment.name
         signature = compute_run_signature(cfg)
 
-        cm = CheckpointManager(self.run_dir, run_name, signature, feature_clipper=self.fc)
+        cm = CheckpointManager(self.run_dir, run_name, signature, feature_clipper=self.fc, seed=cfg.experiment.seed)
         self._verify_or_write_config(cm, signature)
 
         state = cm.load_or_init() if resume else self._fresh_state(cm)
