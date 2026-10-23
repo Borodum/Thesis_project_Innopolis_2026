@@ -65,20 +65,20 @@ Both are exposed as `scoring.layer` and `scoring.timestep` in the config. The de
 
 ## 3. Correctness labels
 
-For each question we compute two independent correctness signals from the **greedy** answer `r_g` vs. the reference `a_ref`:
+For each question we compute **two independent correctness signals** from the **greedy** answer `r_g` vs. the reference `a_ref`. They are reported separately, mirroring the two AUROC columns of INSIDE (Table 1):
 
 | Signal | Definition | Threshold |
 |---|---|---|
-| ROUGE-L | `rougeL.fmeasure(r_g, a_ref)` (stemmed) | `> 0.5` |
-| Semantic | `cosine(emb(r_g), emb(a_ref))` using `sentence-transformers/nli-roberta-large` | `> 0.9` |
+| `correct_rouge` | `rougeL.fmeasure(r_g, a_ref) > 0.5` (stemmed) | 0.5 |
+| `correct_semantic` | `cosine(emb(r_g), emb(a_ref)) > 0.9` using `sentence-transformers/nli-roberta-large` | 0.9 |
 
-The binary correctness label `c` is:
+The two labels are **not** combined into a single OR criterion for the main tables. Each is used with its own AUROC / PCC calculation:
 
-```
-c = 1[ ROUGE-L > 0.5  OR  semantic > 0.9 ]
-```
+- `AUROC(rouge)` uses `1 - correct_rouge` as the hallucination label.
+- `AUROC(semantic)` uses `1 - correct_semantic` as the hallucination label.
+- The paper's target `PCC = 0.456` refers to the **semantic** correctness measure; the ROUGE-L PCC has its own baseline in the paper's tables and is not automatically expected to match 0.456.
 
-For AUROC we use the **hallucination label** `h = 1 - c` and treat the score `s(p)` as the positive-class score.
+An alternative "either" rule `c = 1[ROUGE-L > 0.5 OR semantic > 0.9]` is available in the code as a diagnostic but is not used for the main reproduction tables.
 
 ## 4. Metrics
 
