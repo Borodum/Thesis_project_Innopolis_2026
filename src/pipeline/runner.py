@@ -358,13 +358,44 @@ class ExperimentRunner:
             cm.write_config({**self.config.to_dict(), "run_signature": signature})
 
     def _fresh_state(self, cm: CheckpointManager):
+        """Atomically begin a new checkpoint sequence. Removes old meta + state."""
+        from src.checkpointing.manager import ResumeState
+    
+        # 1. Read old state filename (if any) before deleting the meta file.
+        old_state_file = None
+        if os.path.exists(cm.meta_path):
+            try:
+                with open(cm.meta_path, encoding="utf-8") as f:
+                    old_meta = json.load(f)
+                old_state_file = old_meta.get("state_file")
+            except (OSError, json.JSONDecodeError):
+                old_state_file = None
+    
+        # 2. Truncate results BEFORE deleting meta (order does not matter here,
+        #    but this makes the operation easy to reason about).
         if os.path.exists(cm.results_path):
             with open(cm.results_path, "r+b") as f:
                 f.truncate(0)
+    
+        # 3. Remove old meta so that a crash before the first save leaves a
+        #    clean "no checkpoint" state.
+        if os.path.exists(cm.meta_path):
+            os.remove(cm.meta_path)
+    
+        # 4. Remove the state file it pointed to.
+        if old_state_file:
+            old_path = os.path.join(cm.out_dir, old_state_file)
+            if os.path.exists(old_path):
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+    
+        # 5. Reset FC bank and RNG.
         if self.fc is not None:
             self.fc.reset()
         self._set_seed(self.config.experiment.seed)
-        from src.checkpointing.manager import ResumeState
+    
         return ResumeState({}, 0, None, None)
 
     def _build_generation_kwargs(self, tokenizer) -> Dict:
