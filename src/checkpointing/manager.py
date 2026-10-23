@@ -58,11 +58,13 @@ class CheckpointManager:
         run_name: str,
         run_signature: str,
         feature_clipper=None,
+        seed: int = 2026
     ):
         self.out_dir = out_dir
         self.run_name = run_name
         self.signature = run_signature
         self.feature_clipper = feature_clipper
+        self.seed = int(seed)
 
         os.makedirs(out_dir, exist_ok=True)
         self.results_path = os.path.join(out_dir, "question_results.jsonl")
