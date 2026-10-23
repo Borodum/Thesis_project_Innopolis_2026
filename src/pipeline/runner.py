@@ -126,11 +126,19 @@ class ExperimentRunner:
         cfg.generation.return_scores = getattr(self.scorer, "requires_scores", False)
 
         # 4. Sampler
+        embedding_layer = None
+        embedding_timestep = "auto"
+        if getattr(self.scorer, "requires_embeddings", False):
+            embedding_layer = cfg.scoring.layer
+            embedding_timestep = cfg.scoring.timestep
+        
         self.sampler = ResponseSampler(
             model=self.loaded.model,
             tokenizer=self.loaded.tokenizer,
             settings=cfg.generation,
             generation_kwargs=gen_cfg,
+            embedding_layer=embedding_layer,
+            embedding_timestep=embedding_timestep,
         )
 
         # 5. Data
@@ -234,6 +242,7 @@ class ExperimentRunner:
 
         out: GenerationOutput = self.sampler.sample(prompt)
         score, diag = self.scorer.score(
+            embeddings_per_sample=out.embeddings_per_sample,
             hidden_states_per_sample=out.hidden_states_per_sample,
             ids_per_sample=out.ids_per_sample,
             scores_per_sample=out.scores_per_sample,
@@ -244,7 +253,7 @@ class ExperimentRunner:
         ]
 
         # Free per-sample hidden states.
-        del out.hidden_states_per_sample, out.scores_per_sample
+        del out.embeddings_per_sample, out.hidden_states_per_sample, out.scores_per_sample
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
