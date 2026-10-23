@@ -12,17 +12,16 @@ class BaseScorer(ABC):
     name: str = "base"
     requires_hidden_states: bool = True
     requires_scores: bool = False
+    requires_embeddings: bool = False  # if True, sampler must pre-extract
 
     @abstractmethod
     def score(
         self,
         *,
-        hidden_states_per_sample: Optional[list],
-        ids_per_sample: list[torch.Tensor],
+        embeddings_per_sample: Optional[list[torch.Tensor]] = None,
+        hidden_states_per_sample: Optional[list] = None,
+        ids_per_sample: Optional[list[torch.Tensor]] = None,
         scores_per_sample: Optional[list[torch.Tensor]] = None,
     ) -> tuple[float, dict]:
-        """Return (scalar_score, diagnostics_dict).
-
-        Higher score should indicate greater hallucination risk.
-        """
+        """Higher score = higher hallucination risk. Returns (score, diagnostics)."""
         raise NotImplementedError
