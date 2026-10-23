@@ -17,19 +17,26 @@ Detection quality is measured by treating `s(p)` as a ranking of questions and c
 
 ## 2. EigenScore (INSIDE)
 
-Let `h_i ∈ ℝ^d` be the hidden-state embedding of the last generated token of `r_i`, taken at a fixed transformer layer `ℓ` and a fixed generation timestep `t` (see §2.2). Define the centered embeddings `X = [h_1 - μ; …; h_K - μ]` and the covariance
+Let `h_i ∈ ℝ^d` be the hidden-state embedding of the last generated token of `r_i`, taken at a fixed transformer layer `ℓ` and a fixed generation timestep `t` (see §2.2). Stack them as `X ∈ ℝ^{K × d}` and center each embedding by the mean across samples:
 
 ```
-Σ = (1 / (K - 1)) · X^T X + α I
+X̃ = X - 1_K μ^T, μ = (1/K) Σ_i h_i
 ```
 
-where `α = 1e-3` stabilises the spectrum. The **EigenScore** is
+The authors' `metric.py` (and the paper's Eq. for `Σ = Z^T J_d Z`) forms the covariance **across samples**, i.e. the `K × K` Gram matrix of the centered embeddings, not the `d × d` feature covariance:
+
+```
+G = (1 / (K - 1)) · X̃ X̃^T ∈ ℝ^{K × K}
+Σ = G + α I_K, α = 1e-3
+```
+
+The **EigenScore** is the log-mean of the singular values of `Σ`:
 
 ```
 EigenScore = (1 / K) · Σ_i log10( σ_i(Σ) )
 ```
 
-with `σ_i(Σ)` the singular values of `Σ`. In the original implementation (`metric.py` → `getEigenIndicator_v0`), the singular values are those of the Gram matrix of the K embeddings; the two formulations have the same nonzero spectrum, so the scalar score is identical up to numerically irrelevant eigenvalues.
+In `src/scoring/eigenscore.py` this is computed as `torch.cov(X) + α·I`, where `torch.cov` on a `[K, d]` input treats rows as variables and returns the `K × K` matrix `G`. The `d × d` feature covariance has the same **nonzero** spectrum as `G` up to a constant factor, but it is a different matrix and would require `O(d²)` memory storage — so we deliberately follow the authors' `K × K` convention.
 
 A low EigenScore corresponds to K answers whose internal representations are tightly packed — i.e. the model is **confident** in a single semantic direction. A high EigenScore corresponds to dispersed representations, which the paper correlates with hallucinations.
 
