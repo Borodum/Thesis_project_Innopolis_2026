@@ -37,7 +37,7 @@ A low EigenScore corresponds to K answers whose internal representations are tig
 
 The paper proposes clipping extreme activations at the penultimate layer to reduce the variance contributed by a handful of outlier neurons. Our implementation:
 
-1. Registers a forward hook on `model.model.decoder.layers[-2]`.
+1. Registers a forward hook on `model.decoder.layers[-2]` (the penultimate decoder block of `OPTForCausalLM`).
 2. Keeps a FIFO memory bank of the **raw** last-position activations of shape `[N=3000, hidden]` in `float16` on CPU.
 3. Once the bank is full, recomputes per-neuron percentile bounds on **every forward call** (`q = 0.002` and `1 - q = 0.998`, i.e. tails of `p = 0.2 %` each).
 4. Applies clipping **only to the last token position** — the one whose activation is used to predict the next token.
