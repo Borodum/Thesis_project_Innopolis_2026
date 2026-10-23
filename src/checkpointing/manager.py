@@ -172,11 +172,11 @@ class CheckpointManager:
 
     # ------------------------------------------------------------------
 
-    def _reset_rng_and_fc(self, seed: int = 2023) -> None:
+    def _reset_rng_and_fc(self) -> None:
         if self.feature_clipper is not None:
             self.feature_clipper.reset()
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        random.seed(self.seed)
+        np.random.seed(self.seed)
+        torch.manual_seed(self.seed)
         if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+            torch.cuda.manual_seed_all(self.seed)
