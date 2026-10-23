@@ -40,15 +40,15 @@ FC ablation (Table 2 of INSIDE):
 | with FC | 0.765 | 0.456 |
 
 - CoQA dev: **7,983 QA pairs**.
-- Correctness label (greedy answer): ROUGE-L F-measure `> 0.5` **or** cosine similarity with `sentence-transformers/nli-roberta-large` `> 0.9`.
+- Correctness labels (greedy answer) are evaluated independently: ROUGE-L F-measure `> 0.5` and cosine similarity with `sentence-transformers/nli-roberta-large` `> 0.9`.
 
 ## Installation
 
-Python ≥ 3.10, CUDA ≥ 11.8, GPU with ≥ 12 GB VRAM (T4 or better) for the full run.
+Python ≥ 3.10 and a compatible PyTorch/CUDA installation are required. For the full batched run (`K=10`, `max_new_tokens=256`), use a GPU with substantial VRAM; 24 GB is a more realistic starting point and 40–80 GB is preferable. A 16 GB T4 can still OOM depending on prompt lengths and Transformers/Accelerate versions.
 
 ```bash
-git clone https://github.com/<your-username>/inside-hallucination-detection.git
-cd inside-hallucination-detection
+git clone https://github.com/Borodum/Thesis_project_Innopolis_2026.git
+cd Thesis_project_Innopolis_2026
 pip install -r requirements.txt
 pip install -e .
 ```
@@ -58,8 +58,8 @@ For Google Colab:
 ```python
 from google.colab import drive
 drive.mount("/content/drive")
-!git clone https://github.com/<your-username>/inside-hallucination-detection.git
-%cd inside-hallucination-detection
+!git clone https://github.com/Borodum/Thesis_project_Innopolis_2026.git
+%cd Thesis_project_Innopolis_2026
 !pip install -r requirements.txt
 !pip install -e .
 ```
@@ -93,8 +93,9 @@ python scripts/analyze_results.py --run-dir /content/drive/MyDrive/inside_coqa_o
 ## Model
 
 - **`facebook/opt-6.7b`** loaded in `float16` with `device_map="auto"`.
-- Default `max_memory`: `0: 11GiB`, `cpu: 10GiB`.
-- Offload folder: `/content/opt_offload` (Colab-friendly).
+- `device_map="auto"`; `max_memory: null` lets Accelerate use detected device capacity. Set an explicit integer-keyed map only when you need to constrain GPU/CPU memory.
+- Offload folder: `./offload` relative to the repository working directory.
+- The full run uses **batched** generation; a 100-question **sequential** smoke test is available via `configs/experiments/coqa_opt67b_sequential.yaml`. Do not use sequential for the full dataset unless runtime is not a concern.
 
 ## Experimental Setup
 
@@ -110,7 +111,7 @@ Parameters used for the main reproduction:
 | `TOP_P` | 0.99 |
 | `TOP_K` | 5 |
 | `ALPHA` (EigenScore covariance regularizer) | 1e-3 |
-| `SEED` | 2023 |
+| `SEED` | 2026 |
 | Feature Clipping | enabled |
 | FC memory bank `N` | 3000 |
 | FC percentile `p` | 0.2 % (quantiles 0.002 / 0.998) |
@@ -124,10 +125,11 @@ The public `pipeline/generate.py` from the original repo does not ship a ready-t
 
 - Hook on `model.decoder.layers[-2]` (output of the penultimate decoder block, resolved from `OPTForCausalLM`).
 - Rolling FIFO memory bank of **raw last-position activations** (`capacity = 3000`).
-- Thresholds recomputed **on every forward call** after the bank is full.
+- Thresholds refreshed at the configured interval after the bank is full, and at question boundaries.
 - Clipping applied only to the **last position** used for next-token prediction.
 - During prefill: only the last prompt position is banked (not all prompt tokens), to avoid contaminating the bank with long stories.
 - No clipping until the bank contains 3000 rows (warm-up).
+- For throughput, the default refresh interval is 16 forward calls, with an additional refresh at question boundaries. Set `bounds_refresh_interval: 1` for the closest per-forward update convention in a paper-fidelity run; these settings are not methodologically identical.
 
 ## Generation Modes
 
@@ -135,8 +137,8 @@ Two modes are supported (both produce identical correctness labels; the sampled 
 
 | Mode | Description | Trade-off |
 |---|---|---|
-| `batched` | `K` responses in **one** `model.generate(..., num_return_sequences=K)` call (matches the original pipeline). | Requires more GPU memory for hidden states of `K` sequences. |
-| `sequential` | `K` separate `generate()` calls, embedding extracted immediately, hidden states freed before next call. | Low-memory — recommended for Colab. FC bank updates and RNG consume in different order, so results are **not bit-identical** to `batched`. |
+| `batched` | `K` responses in **one** `model.generate(..., num_return_sequences=K)` call. Only the selected-layer vector at each generation step is retained; the full `output_hidden_states` history is disabled. | Recommended for the full run on a GPU with adequate VRAM; the K-way KV cache still raises peak memory. |
+| `sequential` | `K` separate `generate()` calls, one selected-layer vector captured per step, and the full generation output is freed after each sample. | Use for a 100-question smoke test or low-memory debugging; much slower for all CoQA. FC bank updates and RNG consume in a different order, so results are **not bit-identical** to `batched`. |
 
 Choose via `configs/experiments/coqa_opt67b_{batched,sequential}.yaml`.
 
