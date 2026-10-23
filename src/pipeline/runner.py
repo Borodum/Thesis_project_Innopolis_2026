@@ -78,6 +78,60 @@ def _build_scorer(config: ExperimentConfig) -> BaseScorer:
     raise ValueError(f"Unknown scoring method: {m!r}")
 
 
+def _collect_env_metadata(config: ExperimentConfig, loaded_model=None) -> dict:
+    """Best-effort environment metadata, preferring the actually loaded model revision."""
+    import importlib.metadata as md
+    import platform
+    import sys
+
+    def _ver(name: str) -> Optional[str]:
+        try:
+            return md.version(name)
+        except md.PackageNotFoundError:
+            return None
+
+    meta = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "packages": {
+            "torch": _ver("torch"),
+            "transformers": _ver("transformers"),
+            "datasets": _ver("datasets"),
+            "sentence-transformers": _ver("sentence-transformers"),
+            "numpy": _ver("numpy"),
+            "pandas": _ver("pandas"),
+            "scikit-learn": _ver("scikit-learn"),
+            "rouge-score": _ver("rouge-score"),
+            "accelerate": _ver("accelerate"),
+            "huggingface-hub": _ver("huggingface-hub"),
+        },
+        "cuda_available": torch.cuda.is_available(),
+        "cuda_version": torch.version.cuda if torch.cuda.is_available() else None,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "model": {
+            "id": config.model.model_id,
+            "revision": (
+                getattr(loaded_model, "revision", None)
+                or config.model.revision
+            ),
+        },
+        "dataset": {
+            "id": config.data.dataset_id,
+            "split": config.data.split,
+            "revision": None,
+        },
+    }
+
+    # The hub lookup is best effort only; the run must still be usable offline.
+    try:
+        from huggingface_hub import dataset_info
+        info = dataset_info(config.data.dataset_id)
+        meta["dataset"]["revision"] = getattr(info, "sha", None)
+    except Exception:
+        pass
+    return meta
+
+
 # ----------------------------------------------------------------------
 # Runner
 # ----------------------------------------------------------------------
@@ -85,6 +139,17 @@ def _build_scorer(config: ExperimentConfig) -> BaseScorer:
 class ExperimentRunner:
     def __init__(self, config: ExperimentConfig):
         self.config = config
+        # Sequential mode is intentionally restricted to a smoke test. It is
+        # much slower than batched generation and must not accidentally process
+        # all 7,983 CoQA pairs when n_examples is omitted or overridden.
+        if config.generation.mode == "sequential":
+            if config.data.n_examples is None:
+                config.data.n_examples = 100
+            elif config.data.n_examples > 100:
+                raise ValueError(
+                    "Sequential mode is reserved for smoke tests with at most "
+                    "100 QA pairs. Use the batched config for a full run."
+                )
         self.run_dir = config.experiment.resolved_run_dir()
         self._set_seed(config.experiment.seed)
 
@@ -104,6 +169,10 @@ class ExperimentRunner:
 
         # 1. Model + tokenizer
         self.loaded = load_model(cfg.model)
+        # Pin the actual HF commit used by this process. A later resume that
+        # resolves different weights will get a different run signature.
+        if cfg.model.revision is None and self.loaded.revision:
+            cfg.model.revision = self.loaded.revision
         gen_cfg = self._build_generation_kwargs(self.loaded.tokenizer)
 
         # 2. Feature Clipping
@@ -114,11 +183,13 @@ class ExperimentRunner:
                 hidden_size=int(self.loaded.model.config.hidden_size),
                 capacity=cfg.feature_clipping.memory_bank_size,
                 percentile=cfg.feature_clipping.percentile,
+                bounds_refresh_interval=cfg.feature_clipping.bounds_refresh_interval,
             )
             print(
                 f"[FC] installed on {cfg.feature_clipping.target_layer} "
                 f"(N={cfg.feature_clipping.memory_bank_size}, "
-                f"p={cfg.feature_clipping.percentile}%)"
+                f"p={cfg.feature_clipping.percentile}%, "
+                f"refresh={cfg.feature_clipping.bounds_refresh_interval})"
             )
 
         # 3. Scorer (may enable output scores)
@@ -127,10 +198,22 @@ class ExperimentRunner:
 
         # 4. Sampler
         embedding_layer = None
-        embedding_timestep = "auto"
+        embedding_timestep = cfg.scoring.timestep
         if getattr(self.scorer, "requires_embeddings", False):
-            embedding_layer = cfg.scoring.layer
-            embedding_timestep = cfg.scoring.timestep
+            n_decoder_layers = int(self.loaded.model.config.num_hidden_layers)
+            # The original code uses len(hidden_states[0]) // 2. HF's tuple
+            # includes the embedding output at index 0, so OPT-6.7B selects 16.
+            embedding_layer = (
+                int(cfg.scoring.layer)
+                if cfg.scoring.layer is not None
+                else (n_decoder_layers + 1) // 2
+            )
+            if not 1 <= embedding_layer <= n_decoder_layers:
+                raise ValueError(
+                    f"scoring.layer must be in [1, {n_decoder_layers}], got {embedding_layer}."
+                )
+            if hasattr(self.scorer, "layer"):
+                self.scorer.layer = embedding_layer
         
         self.sampler = ResponseSampler(
             model=self.loaded.model,
@@ -241,12 +324,29 @@ class ExperimentRunner:
         greedy_rouge = rouge.score(reference, greedy)["rougeL"].fmeasure
 
         out: GenerationOutput = self.sampler.sample(prompt)
+        if getattr(self.scorer, "requires_embeddings", False):
+            if out.embeddings_per_sample is None:
+                raise RuntimeError(
+                    "The selected scorer requires precomputed embeddings, but the sampler "
+                    "returned none. Check scoring.layer and sampler configuration."
+                )
+            expected_embeddings = self.config.generation.k_generations
+            if len(out.embeddings_per_sample) != expected_embeddings:
+                raise RuntimeError(
+                    f"Expected {expected_embeddings} embeddings, "
+                    f"received {len(out.embeddings_per_sample)}."
+                )
+
         score, diag = self.scorer.score(
             embeddings_per_sample=out.embeddings_per_sample,
             hidden_states_per_sample=out.hidden_states_per_sample,
             ids_per_sample=out.ids_per_sample,
             scores_per_sample=out.scores_per_sample,
         )
+        if out.selected_steps is not None:
+            diag["selected_steps"] = out.selected_steps
+        if out.num_tokens is not None:
+            diag["num_tokens"] = out.num_tokens
 
         sample_rouge = [
             rouge.score(reference, t)["rougeL"].fmeasure for t in out.texts
@@ -355,117 +455,72 @@ class ExperimentRunner:
                     "Change experiment.name to start a fresh run."
                 )
             return
-    
-        from src.pipeline.runner import _collect_env_metadata
+
         cm.write_config({
             **self.config.to_dict(),
             "run_signature": signature,
-            "env": _collect_env_metadata(self.config),
+            "env": _collect_env_metadata(self.config, self.loaded),
         })
 
-    def _collect_env_metadata(config: ExperimentConfig) -> dict:
-        """Best-effort capture of everything needed to reproduce a run."""
-        import importlib.metadata as md
-        import platform
-        import sys
-    
-        def _ver(name: str) -> Optional[str]:
-            try:
-                return md.version(name)
-            except md.PackageNotFoundError:
-                return None
-    
-        meta = {
-            "python": sys.version.split()[0],
-            "platform": platform.platform(),
-            "packages": {
-                "torch": _ver("torch"),
-                "transformers": _ver("transformers"),
-                "datasets": _ver("datasets"),
-                "sentence-transformers": _ver("sentence-transformers"),
-                "numpy": _ver("numpy"),
-                "pandas": _ver("pandas"),
-                "scikit-learn": _ver("scikit-learn"),
-                "rouge-score": _ver("rouge-score"),
-                "accelerate": _ver("accelerate"),
-            },
-            "cuda_available": torch.cuda.is_available(),
-            "cuda_version": torch.version.cuda if torch.cuda.is_available() else None,
-            "gpu": (
-                torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
-            ),
-        }
-    
-        # Model revision from HF hub, best-effort (needs network; skipped if offline).
-        try:
-            from huggingface_hub import model_info
-    
-            info = model_info(config.model.model_id)
-            meta["model"] = {
-                "id": config.model.model_id,
-                "revision": info.sha,
-            }
-        except Exception:
-            meta["model"] = {"id": config.model.model_id, "revision": None}
-    
-        # Dataset revision, same policy.
-        try:
-            from huggingface_hub import dataset_info
-    
-            info = dataset_info(config.data.dataset_id)
-            meta["dataset"] = {
-                "id": config.data.dataset_id,
-                "split": config.data.split,
-                "revision": info.sha,
-            }
-        except Exception:
-            meta["dataset"] = {
-                "id": config.data.dataset_id,
-                "split": config.data.split,
-                "revision": None,
-            }
-    
-        return meta
-
     def _fresh_state(self, cm: CheckpointManager):
-        """Atomically begin a new checkpoint sequence. Removes old meta + state."""
+        """Begin a fresh run so a crash cannot leave stale metadata pointing to a truncated JSONL."""
         from src.checkpointing.manager import ResumeState
-    
-        # 1. Read old state filename (if any) before deleting the meta file.
-        old_state_file = None
+        import glob
+
+        old_state_files = []
         if os.path.exists(cm.meta_path):
             try:
                 with open(cm.meta_path, encoding="utf-8") as f:
                     old_meta = json.load(f)
-                old_state_file = old_meta.get("state_file")
+                if old_meta.get("state_file"):
+                    old_state_files.append(old_meta["state_file"])
             except (OSError, json.JSONDecodeError):
-                old_state_file = None
-    
-        # 2. Truncate results BEFORE deleting meta (order does not matter here,
-        #    but this makes the operation easy to reason about).
+                pass
+
+        # First make the active commit pointer disappear atomically. If Colab
+        # stops from this point onward, load_or_init() sees no commit and safely
+        # truncates results rather than trusting a stale byte offset.
+        if os.path.exists(cm.meta_path):
+            resetting_meta = cm.meta_path + ".resetting"
+            os.replace(cm.meta_path, resetting_meta)
+        else:
+            resetting_meta = None
+
         if os.path.exists(cm.results_path):
             with open(cm.results_path, "r+b") as f:
                 f.truncate(0)
-    
-        # 3. Remove old meta so that a crash before the first save leaves a
-        #    clean "no checkpoint" state.
-        if os.path.exists(cm.meta_path):
-            os.remove(cm.meta_path)
-    
-        # 4. Remove the state file it pointed to.
-        if old_state_file:
-            old_path = os.path.join(cm.out_dir, old_state_file)
-            if os.path.exists(old_path):
+                f.flush()
+                os.fsync(f.fileno())
+
+        # Remove the state referenced by the old pointer and orphaned state files
+        # belonging to this run. Ignore missing files, which is safe on reset.
+        pattern = os.path.join(cm.out_dir, f"{cm.run_name}_state_*.pt*")
+        for path in set(glob.glob(pattern)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        for name in old_state_files:
+            path = os.path.join(cm.out_dir, name)
+            if os.path.exists(path):
                 try:
-                    os.remove(old_path)
+                    os.remove(path)
                 except OSError:
                     pass
-    
-        # 5. Reset FC bank and RNG.
+        if resetting_meta and os.path.exists(resetting_meta):
+            os.remove(resetting_meta)
+
+        # Also clear an incomplete atomic-write temp file if one exists.
+        for path in (cm.meta_path + ".tmp", cm.config_path + ".tmp"):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
         if self.fc is not None:
             self.fc.reset()
         self._set_seed(self.config.experiment.seed)
-    
         return ResumeState({}, 0, None, None)
 
     def _build_generation_kwargs(self, tokenizer) -> Dict:
@@ -486,15 +541,19 @@ class ExperimentRunner:
             first_tok("\n"),
             int(tokenizer.eos_token_id),
         ]))
-        framing = ["Question:", " Question:", "\n", "Answer:", " Answer:", "Q:", " Q:"]
+        framing = (
+            ["Question:", " Question:", "\n", "Answer:", " Answer:", "Q:", " Q:"]
+            if self.config.generation.bad_words_framing else []
+        )
         bad_words = [[first_tok(t)] for t in framing]
-
-        return {
+        kwargs = {
             "eos_token_id": eos_ids,
-            "bad_words_ids": bad_words,
             "pad_token_id": int(tokenizer.eos_token_id),
             "early_stopping": self.config.generation.early_stopping,
         }
+        if bad_words:
+            kwargs["bad_words_ids"] = bad_words
+        return kwargs
 
     @staticmethod
     def _set_seed(seed: int) -> None:
