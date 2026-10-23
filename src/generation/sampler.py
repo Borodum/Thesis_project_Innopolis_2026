@@ -1,15 +1,19 @@
-"""Response sampling: batched and sequential, with optional hidden states/scores."""
+"""Response sampling for batched and sequential INSIDE runs.
+
+Only one selected decoder-layer activation per generation step is retained for
+EigenScore. This avoids Hugging Face's full `output_hidden_states=True` history,
+which can consume several GiB for K=10 and max_new_tokens=256.
+"""
 
 from __future__ import annotations
 
 import gc
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import torch
 
 from src.config import GenerationSettings
-from src.generation.hidden_states import response_embedding_from_hidden_states
 
 
 @dataclass
@@ -17,14 +21,11 @@ class GenerationOutput:
     texts: List[str]
     ids_per_sample: List[torch.Tensor]
     stop_reasons: List[str]
-    # Precomputed embeddings [hidden] per sample, CPU float32. Populated when
-    # the sampler is configured with an embedding extraction layer.
     embeddings_per_sample: Optional[List[torch.Tensor]] = None
-    # Only populated in batched mode when embeddings cannot be computed
-    # inline (kept for API compatibility and diagnostics; sequential mode
-    # drops hidden states immediately after each sample).
     hidden_states_per_sample: Optional[List[list]] = None
     scores_per_sample: Optional[List[torch.Tensor]] = None
+    selected_steps: Optional[List[int]] = None
+    num_tokens: Optional[List[int]] = None
 
 
 class ResponseSampler:
@@ -43,12 +44,9 @@ class ResponseSampler:
         self.gen_kwargs = generation_kwargs
         self.embedding_layer = embedding_layer
         self.embedding_timestep = embedding_timestep
+        if embedding_layer is not None:
+            self._resolve_embedding_module()  # fail early on an invalid layer
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    @torch.inference_mode()
     def sample(self, prompt: str) -> GenerationOutput:
         if self.settings.mode == "batched":
             return self._sample_batched(prompt)
@@ -69,70 +67,55 @@ class ResponseSampler:
             **self.gen_kwargs,
         )
         generated = output[0, input_len:].detach().cpu()
-        return self.tokenizer.decode(generated.tolist(), skip_special_tokens=True)
+        text, _, _ = self._decode_one(generated)
+        del output, inputs
+        return text
 
     # ------------------------------------------------------------------
-    # Modes
+    # Batched generation: capture only one hidden vector per layer call.
     # ------------------------------------------------------------------
 
+    @torch.inference_mode()
     def _sample_batched(self, prompt: str) -> GenerationOutput:
         inputs = self._prepare(prompt)
         input_len = inputs["input_ids"].shape[1]
-
-        output = self.model.generate(
-            **inputs,
-            do_sample=True,
-            num_beams=1,
-            num_return_sequences=self.settings.k_generations,
-            temperature=self.settings.temperature,
-            top_p=self.settings.top_p,
-            top_k=self.settings.top_k,
-            max_new_tokens=self.settings.max_new_tokens,
-            return_dict_in_generate=True,
-            output_hidden_states=True,
-            output_scores=self.settings.return_scores,
-            use_cache=True,
-            **self.gen_kwargs,
-        )
+        captured: List[torch.Tensor] = []
+        handle = self._install_embedding_capture(captured)
+        output = None
+        try:
+            output = self.model.generate(
+                **inputs,
+                do_sample=True,
+                num_beams=1,
+                num_return_sequences=self.settings.k_generations,
+                temperature=self.settings.temperature,
+                top_p=self.settings.top_p,
+                top_k=self.settings.top_k,
+                max_new_tokens=self.settings.max_new_tokens,
+                return_dict_in_generate=True,
+                output_hidden_states=False,
+                output_scores=self.settings.return_scores,
+                use_cache=True,
+                **self.gen_kwargs,
+            )
+        finally:
+            if handle is not None:
+                handle.remove()
 
         all_ids = output.sequences[:, input_len:].detach().cpu()
-        texts, trimmed_ids, stop_reasons = [], [], []
-        for seq in all_ids:
-            text, trimmed, reason = self._decode_one(seq)
+        texts: List[str] = []
+        trimmed_ids: List[torch.Tensor] = []
+        reasons: List[str] = []
+        for sequence in all_ids:
+            text, trimmed, reason = self._decode_one(sequence)
             texts.append(text)
             trimmed_ids.append(trimmed)
-            stop_reasons.append(reason)
+            reasons.append(reason)
 
-        embeddings_per_sample = None
-        hidden_states_per_sample = None
+        embeddings, selected_steps, token_counts = self._extract_embeddings(captured, trimmed_ids)
+        scores_per_sample = self._collect_scores(output, all_ids.shape[0])
 
-        if output.hidden_states is not None:
-            if self.embedding_layer is not None:
-                # Extract only the K embeddings we need; drop the rest.
-                embeddings_per_sample = []
-                for sample_idx, ids_k in enumerate(trimmed_ids):
-                    emb, _, _ = response_embedding_from_hidden_states(
-                        _slice_hidden_states(output.hidden_states, sample_idx),
-                        ids_k,
-                        layer=self.embedding_layer,
-                        timestep=self.embedding_timestep,
-                    )
-                    embeddings_per_sample.append(emb)
-            else:
-                # Keep full hidden states for callers that need them.
-                hidden_states_per_sample = [
-                    _slice_hidden_states(output.hidden_states, i)
-                    for i in range(all_ids.shape[0])
-                ]
-
-        scores_per_sample = None
-        if self.settings.return_scores and output.scores is not None:
-            scores_per_sample = [
-                torch.stack([s[i].detach().cpu() for s in output.scores])
-                for i in range(all_ids.shape[0])
-            ]
-
-        del output
+        del output, inputs, all_ids, captured
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -140,59 +123,71 @@ class ResponseSampler:
         return GenerationOutput(
             texts=texts,
             ids_per_sample=trimmed_ids,
-            stop_reasons=stop_reasons,
-            embeddings_per_sample=embeddings_per_sample,
-            hidden_states_per_sample=hidden_states_per_sample,
+            stop_reasons=reasons,
+            embeddings_per_sample=embeddings,
+            hidden_states_per_sample=None,
             scores_per_sample=scores_per_sample,
+            selected_steps=selected_steps,
+            num_tokens=token_counts,
         )
 
+    # ------------------------------------------------------------------
+    # Sequential generation: same low-retention capture path, K calls.
+    # ------------------------------------------------------------------
+
+    @torch.inference_mode()
     def _sample_sequential(self, prompt: str) -> GenerationOutput:
         texts: List[str] = []
         ids_list: List[torch.Tensor] = []
-        stop_reasons: List[str] = []
-        embeddings: List[torch.Tensor] = [] if self.embedding_layer is not None else []
-        scores_list: List[torch.Tensor] = [] if self.settings.return_scores else []
+        reasons: List[str] = []
+        embeddings: List[torch.Tensor] = []
+        selected_steps: List[int] = []
+        token_counts: List[int] = []
+        scores_list: List[torch.Tensor] = [] if self.settings.return_scores else None
 
         for _ in range(self.settings.k_generations):
             inputs = self._prepare(prompt)
             input_len = inputs["input_ids"].shape[1]
+            captured: List[torch.Tensor] = []
+            handle = self._install_embedding_capture(captured)
+            output = None
+            try:
+                output = self.model.generate(
+                    **inputs,
+                    do_sample=True,
+                    num_beams=1,
+                    temperature=self.settings.temperature,
+                    top_p=self.settings.top_p,
+                    top_k=self.settings.top_k,
+                    max_new_tokens=self.settings.max_new_tokens,
+                    return_dict_in_generate=True,
+                    output_hidden_states=False,
+                    output_scores=self.settings.return_scores,
+                    use_cache=True,
+                    **self.gen_kwargs,
+                )
+            finally:
+                if handle is not None:
+                    handle.remove()
 
-            output = self.model.generate(
-                **inputs,
-                do_sample=True,
-                temperature=self.settings.temperature,
-                top_p=self.settings.top_p,
-                top_k=self.settings.top_k,
-                max_new_tokens=self.settings.max_new_tokens,
-                return_dict_in_generate=True,
-                output_hidden_states=True,
-                output_scores=self.settings.return_scores,
-                use_cache=True,
-                **self.gen_kwargs,
-            )
-
-            ids = output.sequences[0, input_len:].detach().cpu()
-            text, trimmed, reason = self._decode_one(ids)
+            generated = output.sequences[0, input_len:].detach().cpu()
+            text, trimmed, reason = self._decode_one(generated)
             texts.append(text)
             ids_list.append(trimmed)
-            stop_reasons.append(reason)
+            reasons.append(reason)
 
             if self.embedding_layer is not None:
-                emb, _, _ = response_embedding_from_hidden_states(
-                    output.hidden_states,
-                    trimmed,
-                    layer=self.embedding_layer,
-                    timestep=self.embedding_timestep,
-                )
+                emb, selected_step, n_tokens = self._extract_one_embedding(captured, trimmed, 0)
                 embeddings.append(emb)
+                selected_steps.append(selected_step)
+                token_counts.append(n_tokens)
 
-            if self.settings.return_scores:
+            if self.settings.return_scores and output.scores is not None:
                 scores_list.append(
-                    torch.stack([s[0].detach().cpu() for s in output.scores])
+                    torch.stack([step[0].detach().float().cpu() for step in output.scores])
                 )
 
-            # Drop the FULL generation object; hidden states die here.
-            del output, inputs
+            del output, inputs, captured, generated
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -200,10 +195,12 @@ class ResponseSampler:
         return GenerationOutput(
             texts=texts,
             ids_per_sample=ids_list,
-            stop_reasons=stop_reasons,
+            stop_reasons=reasons,
             embeddings_per_sample=embeddings if self.embedding_layer is not None else None,
-            hidden_states_per_sample=None,   # never retained in sequential mode
-            scores_per_sample=scores_list if self.settings.return_scores else None,
+            hidden_states_per_sample=None,
+            scores_per_sample=scores_list,
+            selected_steps=selected_steps if self.embedding_layer is not None else None,
+            num_tokens=token_counts if self.embedding_layer is not None else None,
         )
 
     # ------------------------------------------------------------------
@@ -217,32 +214,101 @@ class ResponseSampler:
         if max_input_len < 1:
             raise ValueError("max_new_tokens exceeds the model context limit.")
         if inputs["input_ids"].shape[1] > max_input_len:
-            inputs = {k: v[:, -max_input_len:] for k, v in inputs.items()}
-        return {k: v.to(self.model.device) for k, v in inputs.items()}
+            inputs = {key: value[:, -max_input_len:] for key, value in inputs.items()}
+        model_device = getattr(self.model, "device", None)
+        if model_device is None or str(model_device) == "meta":
+            model_device = next(self.model.parameters()).device
+        return {key: value.to(model_device) for key, value in inputs.items()}
+
+    def _eos_ids(self) -> set[int]:
+        value = self.gen_kwargs.get("eos_token_id", self.tokenizer.eos_token_id)
+        if value is None:
+            return set()
+        if isinstance(value, (tuple, list, set)):
+            return {int(token) for token in value}
+        return {int(value)}
 
     def _decode_one(self, ids: torch.Tensor) -> tuple[str, torch.Tensor, str]:
-        """Return (text, trimmed_ids, stop_reason). Never mutates `ids` in place."""
-        eos_ids = set(int(x) for x in self.gen_kwargs["eos_token_id"])
+        """Trim at the first configured EOS without mutating the source tensor."""
         ids_py = ids.tolist()
-        stop_at = next((j for j, t in enumerate(ids_py) if int(t) in eos_ids), None)
-
+        eos_ids = self._eos_ids()
+        stop_at = next((j for j, token in enumerate(ids_py) if int(token) in eos_ids), None)
         if stop_at is not None:
             trimmed = ids[: stop_at + 1].clone()
             reason = "configured_eos"
         else:
             trimmed = ids.clone()
-            if len(trimmed) >= self.settings.max_new_tokens:
-                reason = "max_new_tokens"
-            else:
-                reason = "other_or_blocked_framing"
-
-        text = self.tokenizer.decode(trimmed.tolist(), skip_special_tokens=True)
+            reason = "max_new_tokens" if len(trimmed) >= self.settings.max_new_tokens else "other_or_blocked_framing"
+        text = self.tokenizer.decode(trimmed.tolist(), skip_special_tokens=True).strip()
         return text, trimmed, reason
 
+    def _resolve_embedding_module(self):
+        if self.embedding_layer is None:
+            return None
+        decoder = getattr(getattr(self.model, "model", None), "decoder", None)
+        layers = getattr(decoder, "layers", None)
+        if layers is None:
+            raise TypeError("Selected-layer capture currently supports OPTForCausalLM only.")
+        # HF hidden_states index 0 is the embedding output; index n maps to decoder layer n-1.
+        layer_index = int(self.embedding_layer)
+        if layer_index < 1 or layer_index > len(layers):
+            raise ValueError(
+                f"scoring.layer must be between 1 and {len(layers)} for hidden-state capture; "
+                f"got {layer_index}."
+            )
+        return layers[layer_index - 1]
 
-def _slice_hidden_states(hidden_states, sample_index: int) -> list:
-    """Return a per-sample view of batched hidden states ([1, seq, hidden])."""
-    return [
-        tuple(layer_tensor[sample_index : sample_index + 1] for layer_tensor in step)
-        for step in hidden_states
-    ]
+    def _install_embedding_capture(self, captured: List[torch.Tensor]):
+        if self.embedding_layer is None:
+            return None
+        module = self._resolve_embedding_module()
+
+        def capture_hook(_module, _inputs, output):
+            raw = output[0] if isinstance(output, tuple) else output
+            if torch.is_tensor(raw) and raw.ndim == 3:
+                # Match metric.py indexing: [sample, 0, hidden] at every generation step.
+                captured.append(raw[:, 0, :].detach().clone())
+            return output
+
+        return module.register_forward_hook(capture_hook)
+
+    def _extract_one_embedding(
+        self, captured: List[torch.Tensor], ids: torch.Tensor, sample_index: int
+    ) -> tuple[torch.Tensor, int, int]:
+        # Matches authors' get_num_tokens(): count IDs > 2, then add one.
+        num_tokens = int((ids > 2).sum().item()) + 1
+        step = num_tokens - 2 if self.embedding_timestep == "auto" else int(self.embedding_timestep)
+        # The authors' implementation indexes hidden_states[num_tokens - 2]
+        # directly, so Python negative indexing is valid for very short answers.
+        if not -len(captured) <= step < len(captured):
+            raise IndexError(
+                f"EigenScore timestep {step} is outside captured steps={len(captured)}; "
+                f"num_tokens={num_tokens}, generated_length={len(ids)}."
+            )
+        activation = captured[step]
+        if not 0 <= sample_index < activation.shape[0]:
+            raise IndexError("Sample index outside the captured activation batch.")
+        return activation[sample_index].detach().float().cpu(), step, num_tokens
+
+    def _extract_embeddings(
+        self, captured: List[torch.Tensor], ids_per_sample: List[torch.Tensor]
+    ) -> tuple[Optional[List[torch.Tensor]], Optional[List[int]], Optional[List[int]]]:
+        if self.embedding_layer is None:
+            return None, None, None
+        if len(captured) == 0:
+            raise RuntimeError("No selected-layer activations were captured during generation.")
+        embeddings, steps, counts = [], [], []
+        for sample_index, ids in enumerate(ids_per_sample):
+            emb, step, num_tokens = self._extract_one_embedding(captured, ids, sample_index)
+            embeddings.append(emb)
+            steps.append(int(step))
+            counts.append(int(num_tokens))
+        return embeddings, steps, counts
+
+    def _collect_scores(self, output, batch_size: int) -> Optional[List[torch.Tensor]]:
+        if not self.settings.return_scores or getattr(output, "scores", None) is None:
+            return None
+        return [
+            torch.stack([step[index].detach().float().cpu() for step in output.scores])
+            for index in range(batch_size)
+        ]
