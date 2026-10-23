@@ -354,8 +354,78 @@ class ExperimentRunner:
                     "run_config.json signature mismatch — refusing to mix runs. "
                     "Change experiment.name to start a fresh run."
                 )
-        else:
-            cm.write_config({**self.config.to_dict(), "run_signature": signature})
+            return
+    
+        from src.pipeline.runner import _collect_env_metadata
+        cm.write_config({
+            **self.config.to_dict(),
+            "run_signature": signature,
+            "env": _collect_env_metadata(self.config),
+        })
+
+    def _collect_env_metadata(config: ExperimentConfig) -> dict:
+        """Best-effort capture of everything needed to reproduce a run."""
+        import importlib.metadata as md
+        import platform
+        import sys
+    
+        def _ver(name: str) -> Optional[str]:
+            try:
+                return md.version(name)
+            except md.PackageNotFoundError:
+                return None
+    
+        meta = {
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "packages": {
+                "torch": _ver("torch"),
+                "transformers": _ver("transformers"),
+                "datasets": _ver("datasets"),
+                "sentence-transformers": _ver("sentence-transformers"),
+                "numpy": _ver("numpy"),
+                "pandas": _ver("pandas"),
+                "scikit-learn": _ver("scikit-learn"),
+                "rouge-score": _ver("rouge-score"),
+                "accelerate": _ver("accelerate"),
+            },
+            "cuda_available": torch.cuda.is_available(),
+            "cuda_version": torch.version.cuda if torch.cuda.is_available() else None,
+            "gpu": (
+                torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+            ),
+        }
+    
+        # Model revision from HF hub, best-effort (needs network; skipped if offline).
+        try:
+            from huggingface_hub import model_info
+    
+            info = model_info(config.model.model_id)
+            meta["model"] = {
+                "id": config.model.model_id,
+                "revision": info.sha,
+            }
+        except Exception:
+            meta["model"] = {"id": config.model.model_id, "revision": None}
+    
+        # Dataset revision, same policy.
+        try:
+            from huggingface_hub import dataset_info
+    
+            info = dataset_info(config.data.dataset_id)
+            meta["dataset"] = {
+                "id": config.data.dataset_id,
+                "split": config.data.split,
+                "revision": info.sha,
+            }
+        except Exception:
+            meta["dataset"] = {
+                "id": config.data.dataset_id,
+                "split": config.data.split,
+                "revision": None,
+            }
+    
+        return meta
 
     def _fresh_state(self, cm: CheckpointManager):
         """Atomically begin a new checkpoint sequence. Removes old meta + state."""
