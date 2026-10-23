@@ -39,6 +39,8 @@ class SequenceLogProbability(BaseScorer):
 
     name = "sequence_logprob"
     requires_scores = True
+    requires_hidden_states = False
+    requires_embeddings = False
 
     def score(self, *, hidden_states_per_sample, ids_per_sample, scores_per_sample=None):
         if scores_per_sample is None:
@@ -60,6 +62,8 @@ class TokenEntropy(BaseScorer):
 
     name = "token_entropy"
     requires_hidden_states = False
+    requires_scores = True
+    requires_embeddings = False
 
     def score(self, *, hidden_states_per_sample, ids_per_sample, scores_per_sample=None):
         if scores_per_sample is None:
