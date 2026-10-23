@@ -122,7 +122,7 @@ Parameters used for the main reproduction:
 
 The public `pipeline/generate.py` from the original repo does not ship a ready-to-plug FC hook for current HF OPT models. Our implementation is a **transparent adaptation** of the method described in the paper, not a bit-exact reproduction of the authors' unpublished FC code:
 
-- Hook on `model.model.decoder.layers[-2]` (output of the penultimate decoder block).
+- Hook on `model.decoder.layers[-2]` (output of the penultimate decoder block, resolved from `OPTForCausalLM`).
 - Rolling FIFO memory bank of **raw last-position activations** (`capacity = 3000`).
 - Thresholds recomputed **on every forward call** after the bank is full.
 - Clipping applied only to the **last position** used for next-token prediction.
