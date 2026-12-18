@@ -1,0 +1,27 @@
+defaults: "../default.yaml"
+
+experiment:
+  name: "inside_server_preflight_k10"
+  run_dir: "./runs/server_preflight_k10"
+
+data:
+  n_examples: 3
+
+generation:
+  mode: "batched"
+  k_generations: 10
+  max_new_tokens: 256
+
+feature_clipping:
+  enabled: true
+  memory_bank_size: 3000
+  percentile: 0.2
+  target_layer: "model.decoder.layers[-2]"
+  bounds_refresh_interval: 16
+
+scoring:
+  method: "eigenscore"
+  alpha: 0.001
+
+checkpointing:
+  every_n_questions: 1

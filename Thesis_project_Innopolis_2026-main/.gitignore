@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.ipynb_checkpoints/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Data & checkpoints
+data/*
+!data/.gitkeep
+*.jsonl
+*.csv
+*.pt
+checkpoints/
+runs/
+
+# Offload / model cache
+opt_offload/
+.cache/
+~/.cache/huggingface/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+tensorboard/
+wandb/
+
+# IDE
+.vscode/
+.idea/
+
+offload/

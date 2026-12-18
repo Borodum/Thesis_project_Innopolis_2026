@@ -1,0 +1,10 @@
+defaults: "../default.yaml"
+
+experiment:
+  name: "inside_coqa_opt67b_full_fc_batched_l40"
+
+model:
+  revision: "a45aa65bbeb77c1558bc99bedc6779195462dab0"
+
+generation:
+  mode: "batched"

@@ -1,0 +1,55 @@
+# =====================================================================
+# Default config for INSIDE / CoQA / OPT-6.7B reproduction.
+# All fields map 1:1 to src/config.py ExperimentConfig.
+# =====================================================================
+
+experiment:
+  name: "inside_coqa_opt67b_full_fc"
+  run_dir: null                # null -> auto: {BASE_OUT_DIR}/{name}
+  base_out_dir: "./runs"       # set to /content/drive/MyDrive/... on Colab
+  seed: 2026
+
+model:
+  model_id: "facebook/opt-6.7b"
+  revision: null               # resolved HF commit is pinned into run_config.json
+  dtype: "float16"
+  device_map: "auto"
+  max_memory: null             # let Accelerate detect available memory by default
+  offload_folder: "./offload"
+
+data:
+  dataset_id: "stanfordnlp/coqa"
+  split: "validation"
+  n_examples: null             # null -> use every QA pair
+  prompt_template: "story_question_answer"   # story + " Q: " + question + " A:"
+
+generation:
+  mode: "batched"              # "batched" | "sequential"
+  k_generations: 10
+  max_new_tokens: 256
+  temperature: 0.5
+  top_p: 0.99
+  top_k: 5
+  early_stopping: true
+  bad_words_framing: true
+
+scoring:
+  method: "eigenscore"
+  alpha: 1.0e-3
+  layer: null                  # null -> middle layer (len(hidden_states[0]) // 2)
+  timestep: "auto"             # "auto" -> num_tokens - 2 (authors' convention)
+
+feature_clipping:
+  enabled: true
+  memory_bank_size: 3000
+  percentile: 0.2              # each tail, in percent
+  target_layer: "model.decoder.layers[-2]"
+  bounds_refresh_interval: 16 # refresh every N hook calls, plus question boundaries
+
+correctness:
+  rouge_l_threshold: 0.5
+  semantic_threshold: 0.9
+  semantic_model: "sentence-transformers/nli-roberta-large"
+
+checkpointing:
+  every_n_questions: 25
