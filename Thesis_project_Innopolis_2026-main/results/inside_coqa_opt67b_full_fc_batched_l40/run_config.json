@@ -1,0 +1,83 @@
+{
+  "experiment": {
+    "name": "inside_coqa_opt67b_full_fc_batched_l40",
+    "run_dir": "runs/inside_coqa_opt67b_full_fc_batched_gpu1_fresh",
+    "base_out_dir": "./runs",
+    "seed": 2026
+  },
+  "model": {
+    "model_id": "facebook/opt-6.7b",
+    "revision": "a45aa65bbeb77c1558bc99bedc6779195462dab0",
+    "dtype": "float16",
+    "device_map": "auto",
+    "max_memory": null,
+    "offload_folder": "./offload"
+  },
+  "data": {
+    "dataset_id": "stanfordnlp/coqa",
+    "split": "validation",
+    "n_examples": null,
+    "prompt_template": "story_question_answer"
+  },
+  "generation": {
+    "mode": "batched",
+    "k_generations": 10,
+    "max_new_tokens": 256,
+    "temperature": 0.5,
+    "top_p": 0.99,
+    "top_k": 5,
+    "early_stopping": true,
+    "bad_words_framing": true,
+    "return_scores": false
+  },
+  "scoring": {
+    "method": "eigenscore",
+    "alpha": 0.001,
+    "layer": null,
+    "timestep": "auto"
+  },
+  "feature_clipping": {
+    "enabled": true,
+    "memory_bank_size": 3000,
+    "percentile": 0.2,
+    "target_layer": "model.decoder.layers[-2]",
+    "bounds_refresh_interval": 16
+  },
+  "correctness": {
+    "rouge_l_threshold": 0.5,
+    "semantic_threshold": 0.9,
+    "semantic_model": "sentence-transformers/nli-roberta-large"
+  },
+  "checkpointing": {
+    "every_n_questions": 25
+  },
+  "run_signature": "e7db9389472339ab93e397665a1e03f93bc2ed0032105663c0711fe8c2b8d875",
+  "env": {
+    "python": "3.13.5",
+    "platform": "Linux-5.15.0-198-generic-x86_64-with-glibc2.35",
+    "packages": {
+      "torch": "2.8.0",
+      "transformers": "4.57.3",
+      "datasets": "5.0.1",
+      "sentence-transformers": "3.1.1",
+      "numpy": "2.3.3",
+      "pandas": "2.3.3",
+      "scikit-learn": "1.7.2",
+      "rouge-score": "0.1.2",
+      "accelerate": "1.16.0",
+      "huggingface-hub": "0.36.0"
+    },
+    "cuda_available": true,
+    "cuda_version": "12.8",
+    "gpu": "NVIDIA L40",
+    "model": {
+      "id": "facebook/opt-6.7b",
+      "revision": "a45aa65bbeb77c1558bc99bedc6779195462dab0"
+    },
+    "dataset": {
+      "id": "stanfordnlp/coqa",
+      "split": "validation",
+      "revision": "0d9e9952f1ef6e5415492d3d84b5873259137e3c"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "run_signature": "e7db9389472339ab93e397665a1e03f93bc2ed0032105663c0711fe8c2b8d875",
+  "committed_offset": 25853060,
+  "completed_count": 7983,
+  "last_question_id": "499_11",
+  "state_file": "inside_coqa_opt67b_full_fc_batched_l40_state_07983.pt",
+  "updated_at_unix": 1796464867.5332997
+}

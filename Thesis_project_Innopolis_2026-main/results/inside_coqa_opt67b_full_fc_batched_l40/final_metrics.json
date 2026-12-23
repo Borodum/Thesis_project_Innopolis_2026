@@ -1,0 +1,19 @@
+{
+  "scorer": "eigenscore",
+  "ROUGE_L": {
+    "n_questions": 7983,
+    "n_correct": 2276,
+    "n_hallucinations": 5707,
+    "auroc": 0.77091494643368,
+    "pcc": 0.43024816572357805
+  },
+  "n_questions": 7983,
+  "run_signature": "e7db9389472339ab93e397665a1e03f93bc2ed0032105663c0711fe8c2b8d875",
+  "semantic_similarity": {
+    "n_questions": 7983,
+    "n_correct": 2141,
+    "n_hallucinations": 5842,
+    "auroc": 0.7601640410619936,
+    "pcc": 0.4405345280980101
+  }
+}
